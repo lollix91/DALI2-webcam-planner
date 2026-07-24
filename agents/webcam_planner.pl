@@ -7,8 +7,8 @@
 %% Agents:
 %%   planner   — receives crowd_report events from the Python bridge,
 %%               maintains beliefs about crowd levels per monument,
-%%               and computes an optimal visit schedule (least crowded
-%%               first).  Can also query the AI oracle for high-level
+%%               and computes a crowd-prioritized visit ordering (least
+%%               crowded first).  Can also query the AI oracle for high-level
 %%               travel advice.
 %%   monitor   — logs all events and provides a situational awareness
 %%               overview via internal events.
@@ -57,26 +57,39 @@ remember_event_mod(crowd_report(_,_,_,_,_,_,_,_,_), number(50), last).
 crowd_reportE(WId, Name, Crowd, Weather, Desc, Vis, WDesc, Lat, Lon) :>
     log("Report: ~w (~w) crowd=~w weather=~w vis=~w",
         [Name, WId, Crowd, Weather, Vis]),
-    %% Update belief: retract old monument data, assert new
-    ( believes(monument(WId, _, _, _, _, _, _, _, _))
-    ->  retract_belief(monument(WId, _, _, _, _, _, _, _, _))
-    ;   true
-    ),
-    assert_belief(monument(WId, Name, Crowd, Weather, Desc, Vis, WDesc, Lat, Lon)),
-    %% Update monument list
-    ( believes(monuments(L)),
-      \+ member(WId, L)
-    ->  retract_belief(monuments(L)),
-        assert_belief(monuments([WId | L]))
-    ;   true
-    ),
-    %% Track scan count
-    believes(scan_count(N)),
-    retract_belief(scan_count(N)),
-    N1 is N + 1,
-    assert_belief(scan_count(N1)),
-    send(monitor, log_event(crowd_update, planner, [WId, Name, Crowd, Weather])),
-    do(compute_plan).
+    ( \+ ( integer(Crowd), Crowd >= 0, Crowd =< 10 )
+    ->  %% Rule-based sanity check: reject out-of-range VLM estimates
+        log("INVALID crowd_level ~w for ~w (~w) -- report discarded",
+            [Crowd, Name, WId]),
+        send(monitor, log_event(invalid_report, planner, [WId, Crowd]))
+    ;   %% Update belief: retract old monument data, assert new
+        ( believes(monument(WId, _, _, _, _, _, _, _, _))
+        ->  retract_belief(monument(WId, _, _, _, _, _, _, _, _))
+        ;   true
+        ),
+        assert_belief(monument(WId, Name, Crowd, Weather, Desc, Vis, WDesc, Lat, Lon)),
+        %% Flag low-confidence reports (poor visibility) as a reliability signal
+        ( believes(low_confidence(WId)) -> retract_belief(low_confidence(WId)) ; true ),
+        ( Vis == poor
+        ->  assert_belief(low_confidence(WId)),
+            log("LOW-CONFIDENCE report for ~w (~w): visibility poor", [Name, WId])
+        ;   true
+        ),
+        %% Update monument list
+        ( believes(monuments(L)),
+          \+ member(WId, L)
+        ->  retract_belief(monuments(L)),
+            assert_belief(monuments([WId | L]))
+        ;   true
+        ),
+        %% Track scan count
+        believes(scan_count(N)),
+        retract_belief(scan_count(N)),
+        N1 is N + 1,
+        assert_belief(scan_count(N1)),
+        send(monitor, log_event(crowd_update, planner, [WId, Name, Crowd, Weather])),
+        do(compute_plan)
+    ).
 
 %% Handle analysis errors from the bridge.
 analysis_errorE(WId, Reason) :>
@@ -93,7 +106,7 @@ request_scanE :>
     log("Forwarding scan request to webcam bridge"),
     send(webcam_bridge, request_scan).
 
-%% ── Action: compute optimal visit plan ──────────────────────────────
+%% ── Action: compute crowd-prioritized visit plan ────────────────────
 
 compute_planA :-
     findall(
